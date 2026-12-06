@@ -227,9 +227,9 @@ class KeychainModule(
           selectedStorage = storage
           throwIfInsufficientLevel(storage, level)
           val promptInfo = getPromptInfo(options)
-          val existing = prefsStorage.getEncryptedEntry(alias)
+          val hasExisting = prefsStorage.hasEntry(alias)
           val oldStorageName =
-            existing?.cipherStorageName?.takeIf { it != storage.getCipherStorageName() }
+            prefsStorage.getCipherStorageName(alias)?.takeIf { it != storage.getCipherStorageName() }
           if (oldStorageName != null) {
             val oldStorage = getCipherStorageByName(oldStorageName)
             (oldStorage as? CipherStorageBase)?.getKeyStoreAndLoad()
@@ -238,7 +238,7 @@ class KeychainModule(
             oldStorage?.removeKey(alias)
           }
           val result = encryptToResult(
-            alias, storage, username, password, level, promptInfo, mayReplaceKey = existing == null || oldStorageName != null
+            alias, storage, username, password, level, promptInfo, mayReplaceKey = !hasExisting || oldStorageName != null
           )
           prefsStorage.storeEncryptedEntry(alias, result)
           val results = Arguments.createMap()

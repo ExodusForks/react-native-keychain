@@ -114,9 +114,10 @@ class DataStorePrefsStorage(
   }
 
   override fun hasEntry(service: String): Boolean {
-    val hasUsername = prefsData[stringPreferencesKey(getKeyForUsername(service))] != null
-    val hasPassword = prefsData[stringPreferencesKey(getKeyForPassword(service))] != null
-    return getCipherStorageName(service) != null && hasUsername && hasPassword
+    val data = prefsData
+    return data[stringPreferencesKey(getKeyForCipherStorage(service))] != null &&
+      data[stringPreferencesKey(getKeyForUsername(service))] != null &&
+      data[stringPreferencesKey(getKeyForPassword(service))] != null
   }
 
   private fun getBytes(prefKey: Preferences.Key<String>): ByteArray? {

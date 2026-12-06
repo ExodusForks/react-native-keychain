@@ -13,6 +13,10 @@ interface PrefsStorageBase {
 
   fun getEncryptedEntry(service: String): ResultSet?
 
+  fun hasEntry(service: String): Boolean
+
+  fun getCipherStorageName(service: String): String?
+
   fun removeEntry(service: String)
 
   fun storeEncryptedEntry(service: String, encryptionResult: EncryptionResult)

@@ -227,9 +227,9 @@ class KeychainModule(
           selectedStorage = storage
           throwIfInsufficientLevel(storage, level)
           val promptInfo = getPromptInfo(options)
-          val existing = prefsStorage.getEncryptedEntry(alias)
+          val hasExisting = prefsStorage.hasEntry(alias)
           val oldStorageName =
-            existing?.cipherStorageName?.takeIf { it != storage.getCipherStorageName() }
+            prefsStorage.getCipherStorageName(alias)?.takeIf { it != storage.getCipherStorageName() }
           if (oldStorageName != null) {
             val oldStorage = getCipherStorageByName(oldStorageName)
             (oldStorage as? CipherStorageBase)?.getKeyStoreAndLoad()
@@ -238,7 +238,7 @@ class KeychainModule(
             oldStorage?.removeKey(alias)
           }
           val result = encryptToResult(
-            alias, storage, username, password, level, promptInfo, mayReplaceKey = existing == null || oldStorageName != null
+            alias, storage, username, password, level, promptInfo, mayReplaceKey = !hasExisting || oldStorageName != null
           )
           prefsStorage.storeEncryptedEntry(alias, result)
           val results = Arguments.createMap()
@@ -406,9 +406,9 @@ class KeychainModule(
         try {
           // First we clean up the cipher storage (using the cipher storage that was used to store
           // the entry)
-          val resultSet = prefsStorage.getEncryptedEntry(alias)
-          if (resultSet != null) {
-            val cipherStorage = getCipherStorageByName(resultSet.cipherStorageName)
+          val cipherStorageName = prefsStorage.getCipherStorageName(alias)
+          if (cipherStorageName != null) {
+            val cipherStorage = getCipherStorageByName(cipherStorageName)
             cipherStorage?.removeKey(alias)
           }
           // And then we remove the entry in the shared preferences
@@ -435,8 +435,7 @@ class KeychainModule(
   fun hasInternetCredentialsForOptions(options: ReadableMap, promise: Promise) {
     val server = options.getString(Maps.SERVER)
     val alias = getAliasOrDefault(server)
-    val resultSet = prefsStorage.getEncryptedEntry(alias)
-    if (resultSet == null) {
+    if (!prefsStorage.hasEntry(alias)) {
       Log.e(KEYCHAIN_MODULE, "No entry found for service: $alias")
       promise.resolve(false)
       return
@@ -447,8 +446,7 @@ class KeychainModule(
   @ReactMethod
   fun hasGenericPasswordForOptions(options: ReadableMap?, promise: Promise) {
     val service = getServiceOrDefault(options)
-    val resultSet = prefsStorage.getEncryptedEntry(service)
-    if (resultSet == null) {
+    if (!prefsStorage.hasEntry(service)) {
       Log.e(KEYCHAIN_MODULE, "No entry found for service: $service")
       promise.resolve(false)
       return

@@ -18,6 +18,7 @@ import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForUsername
 import com.oblador.keychain.PrefsStorageBase.Companion.isKeyForCipherStorage
 import com.oblador.keychain.PrefsStorageBase.ResultSet
 import com.oblador.keychain.cipherStorage.CipherStorage
+import com.oblador.keychain.exceptions.KeyStoreAccessException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -107,12 +108,24 @@ class DataStorePrefsStorage(
     return getBytes(key)
   }
 
-  private fun getCipherStorageName(service: String): String? {
+  override fun getCipherStorageName(service: String): String? {
     val key = stringPreferencesKey(getKeyForCipherStorage(service))
     return prefsData[key]
   }
 
+  override fun hasEntry(service: String): Boolean {
+    val data = prefsData
+    return data[stringPreferencesKey(getKeyForCipherStorage(service))] != null &&
+      data[stringPreferencesKey(getKeyForUsername(service))] != null &&
+      data[stringPreferencesKey(getKeyForPassword(service))] != null
+  }
+
   private fun getBytes(prefKey: Preferences.Key<String>): ByteArray? {
-    return prefsData[prefKey]?.let { Base64.decode(it, Base64.DEFAULT) }
+    val encoded = prefsData[prefKey] ?: return null
+    return try {
+      Base64.decode(encoded, Base64.DEFAULT)
+    } catch (e: IllegalArgumentException) {
+      throw KeyStoreAccessException("Malformed Base64 in stored record for ${prefKey.name}", e)
+    }
   }
 }

@@ -322,6 +322,53 @@ abstract class CipherStorageBase(
   }
 
   /**
+   * Encrypt with the key for a write. When no stored entry depends on that key and the Keystore
+   * refuses it, replace it once with a key outside StrongBox and encrypt again.
+   */
+  protected fun encryptWithWriteKey(
+    safeAlias: String,
+    level: SecurityLevel,
+    retries: AtomicInteger,
+    mayReplaceKey: Boolean,
+    encrypt: (Key) -> CipherStorage.EncryptionResult
+  ): CipherStorage.EncryptionResult {
+    try {
+      return withKeystoreRetries { encrypt(extractGeneratedKey(safeAlias, level, retries, mayReplaceKey)) }
+    } catch (fail: Throwable) {
+      if (!mayReplaceKey || !isKeystoreRefusal(fail)) throw fail
+      Log.w(LOG_TAG, "Keystore refused the unused key for alias: $safeAlias, replacing it outside StrongBox", fail)
+      try {
+        replaceKeyOutsideStrongBox(safeAlias, level)
+        return withKeystoreRetries { encrypt(extractExistingKey(safeAlias, AtomicInteger(1))) }
+      } catch (again: Throwable) {
+        again.addSuppressed(fail)
+        throw again
+      }
+    }
+  }
+
+  private fun isKeystoreRefusal(fail: Throwable): Boolean {
+    var current: Throwable? = fail
+    var depth = 0
+    while (current != null && depth < MAX_RETRIABLE_CAUSE_DEPTH) {
+      if (current is GeneralSecurityException || current is ProviderException) return true
+      current = current.cause
+      depth++
+    }
+    return false
+  }
+
+  private fun replaceKeyOutsideStrongBox(safeAlias: String, level: SecurityLevel) {
+    val keyStore = getKeyStoreAndLoad()
+    try {
+      if (keyStore.containsAlias(safeAlias)) keyStore.deleteEntry(safeAlias)
+    } catch (fail: KeyStoreException) {
+      Log.w(LOG_TAG, "Could not delete the refused key for alias: $safeAlias, generating over it", fail)
+    }
+    generateKeyAndStoreUnderAlias(safeAlias, level, allowStrongBox = false)
+  }
+
+  /**
    * Run a Keystore operation again when the system reports its failure as transient or as a
    * system error (API 33 and later). Any other failure propagates unchanged.
    */
@@ -494,13 +541,13 @@ abstract class CipherStorageBase(
 
   /** Get the most secured keystore */
   @Throws(GeneralSecurityException::class)
-  fun generateKeyAndStoreUnderAlias(alias: String, requiredLevel: SecurityLevel) {
+  fun generateKeyAndStoreUnderAlias(alias: String, requiredLevel: SecurityLevel, allowStrongBox: Boolean = true) {
     // Firstly, try to generate the key as safe as possible (strongbox).
     // see https://developer.android.com/training/articles/keystore#HardwareSecurityModule
 
     var secretKey: Key? = null
 
-    if (isStrongboxAvailable) {
+    if (allowStrongBox && isStrongboxAvailable) {
       try {
         secretKey = tryGenerateStrongBoxSecurityKey(alias)
       } catch (ex: GeneralSecurityException) {

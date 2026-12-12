@@ -95,9 +95,7 @@ class CipherStorageKeystoreAesCbc(
         val retries = AtomicInteger(1)
 
         try {
-            val result = withKeystoreRetries {
-                val key = extractGeneratedKey(safeAlias, level, retries, mayReplaceKey)
-
+            val result = encryptWithWriteKey(safeAlias, level, retries, mayReplaceKey) { key ->
                 CipherStorage.EncryptionResult(
                     encryptString(key, username), encryptString(key, password), this
                 )

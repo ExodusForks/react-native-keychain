@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.UserNotAuthenticatedException
 import android.util.Log
@@ -27,6 +28,7 @@ import java.security.NoSuchAlgorithmException
 import java.security.spec.InvalidKeySpecException
 import java.security.spec.X509EncodedKeySpec
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Cipher
 import javax.crypto.NoSuchPaddingException
 
 /** Fingerprint biometry protected storage. */
@@ -70,6 +72,7 @@ class CipherStorageKeystoreRsaEcb(
     val retries = AtomicInteger(1)
     try {
       extractGeneratedKey(safeAlias, level, retries, mayReplaceKey)
+      rekeyIfPrivateKeyPermanentlyInvalidated(safeAlias, level)
       val result = innerEncryptedCredentials(safeAlias, password, username)
       handler.onEncrypt(result, null)
     } catch (e: Exception) {
@@ -173,6 +176,33 @@ class CipherStorageKeystoreRsaEcb(
     return CipherStorage.EncryptionResult(
       encryptString(key, username), encryptString(key, password), this
     )
+  }
+
+  /**
+   * RSA encrypts with the public key, so a save succeeds even when its private key is permanently
+   * invalidated, leaving an undecryptable record. Replace the keypair only on a confirmed
+   * invalidation (the stored entry is already unreadable); any other outcome leaves the key.
+   */
+  @Throws(GeneralSecurityException::class)
+  private fun rekeyIfPrivateKeyPermanentlyInvalidated(alias: String, level: SecurityLevel) {
+    if (!isPrivateKeyPermanentlyInvalidated(alias)) return
+    Log.w(LOG_TAG, "Private key for alias $alias is permanently invalidated; regenerating")
+    getKeyStoreAndLoad().deleteEntry(alias)
+    generateKeyAndStoreUnderAlias(alias, level)
+  }
+
+  private fun isPrivateKeyPermanentlyInvalidated(alias: String): Boolean {
+    return try {
+      val privateKey = getKeyStoreAndLoad().getKey(alias, null) ?: return false
+      Cipher.getInstance(TRANSFORMATION_RSA_ECB_PKCS1).init(Cipher.DECRYPT_MODE, privateKey)
+      false
+    } catch (e: KeyPermanentlyInvalidatedException) {
+      true
+    } catch (e: UserNotAuthenticatedException) {
+      false
+    } catch (e: Throwable) {
+      false
+    }
   }
 
   /** Get builder for encryption and decryption operations with required user Authentication. */

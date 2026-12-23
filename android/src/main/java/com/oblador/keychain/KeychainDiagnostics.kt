@@ -18,6 +18,8 @@ object KeychainDiagnostics {
   const val OPERATION_READ = "read"
   const val OPERATION_SAVE = "save"
 
+  const val TEE_COPY_STATE = "teeCopyState"
+
   /** Enough to reach the Keystore's error under the library's own wrappers. */
   private const val MAX_CAUSES = 8
 
@@ -25,7 +27,8 @@ object KeychainDiagnostics {
     error: Throwable,
     operation: String,
     storage: CipherStorage?,
-    alias: String
+    alias: String,
+    teeCopyState: String? = null
   ): Map<String, Any?> {
     val causes = causeChain(error)
     val diagnostics = mutableMapOf<String, Any?>(
@@ -46,6 +49,8 @@ object KeychainDiagnostics {
       diagnostics["keySecurityLevel"] = key.securityLevel
       diagnostics["keyCreatedAt"] = key.createdAt?.toDouble()
     }
+
+    if (teeCopyState != null) diagnostics[TEE_COPY_STATE] = teeCopyState
 
     return diagnostics
   }

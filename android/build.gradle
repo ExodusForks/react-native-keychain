@@ -47,6 +47,12 @@ android {
     sourceCompatibility JavaVersion.VERSION_17
     targetCompatibility JavaVersion.VERSION_17
   }
+
+  testOptions {
+    unitTests {
+      includeAndroidResources = true
+    }
+  }
 }
 
 repositories {
@@ -81,6 +87,9 @@ dependencies {
 
   // Used to store encrypted data
   implementation("androidx.datastore:datastore-preferences:1.1.1")
+
+  testImplementation 'junit:junit:4.13.2'
+  testImplementation 'org.robolectric:robolectric:4.12.2'
 }
 
 if (isNewArchitectureEnabled()) {

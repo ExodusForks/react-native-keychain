@@ -9,6 +9,7 @@ import android.util.Log
 import com.facebook.react.bridge.ReactApplicationContext
 import com.oblador.keychain.KeychainModule.KnownCiphers
 import com.oblador.keychain.SecurityLevel
+import com.oblador.keychain.TeeCopyCipher
 import com.oblador.keychain.cipherStorage.CipherStorageKeystoreAesCbc.IV.IV_LENGTH
 import com.oblador.keychain.resultHandler.ResultHandler
 import com.oblador.keychain.exceptions.CryptoFailedException
@@ -28,7 +29,7 @@ import javax.crypto.spec.IvParameterSpec
 class CipherStorageKeystoreAesCbc(
     reactContext: ReactApplicationContext,
     useStrongBox: Boolean = true
-) : CipherStorageBase(reactContext, useStrongBox) {
+) : CipherStorageBase(reactContext, useStrongBox), TeeCopyCipher {
 
     // region Constants
     /** AES */
@@ -140,6 +141,26 @@ class CipherStorageKeystoreAesCbc(
             throw CryptoFailedException("Could not decrypt data with alias: $alias", e)
         } catch (fail: Throwable) {
             handler.onDecrypt(null, fail)
+        }
+    }
+
+    // endregion
+
+    // region TEE copy
+
+    override fun generateTeeKey(alias: String) =
+        generateKeyAndStoreUnderAlias(alias, SecurityLevel.SECURE_HARDWARE, allowStrongBox = false)
+
+    override fun encryptCopy(alias: String, username: String, password: String): CipherStorage.EncryptionResult {
+        val key = extractExistingKey(alias, AtomicInteger(1))
+        return CipherStorage.EncryptionResult(encryptString(key, username), encryptString(key, password), this)
+    }
+
+    override fun decryptCopy(alias: String, username: ByteArray, password: ByteArray): CipherStorage.DecryptionResult {
+        val retries = AtomicInteger(1)
+        return withKeystoreRetries {
+            val key = extractExistingKey(alias, retries)
+            CipherStorage.DecryptionResult(decryptBytes(key, username), decryptBytes(key, password))
         }
     }
 

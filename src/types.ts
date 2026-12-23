@@ -83,6 +83,14 @@ export type GetOptions = {
    * @default SECURITY_RULES.AUTOMATIC_UPGRADE
    */
   rules?: SECURITY_RULES;
+  /** Keep a second copy of the item under a key in the TEE when the item's own key is in StrongBox,
+   * and read the copy when the item can't be decrypted. The copy is made on a successful read.
+   * Only for `STORAGE_TYPE.AES_CBC`. Saving or resetting the item removes the copy with or without
+   * this option.
+   * @platform Android
+   * @default false
+   */
+  teeCopy?: boolean;
   /** Authentication prompt details or a title string.
    * @default
    * ```json
@@ -121,6 +129,17 @@ export type Result = {
 };
 
 /**
+ * State of an item's TEE copy after a read:
+ * - `none`: there is no copy, and a successful read found no need for one
+ * - `created`: this read made the copy
+ * - `valid`: a copy of the current item exists
+ * - `stale`: the copy belonged to an older item and was not used
+ * - `failed`: making or decrypting the copy failed; the next read tries again
+ * @platform Android
+ */
+export type TeeCopyState = 'none' | 'created' | 'valid' | 'stale' | 'failed';
+
+/**
  * User credentials returned by keychain functions.
  */
 export type UserCredentials = {
@@ -128,6 +147,18 @@ export type UserCredentials = {
   username: string;
   /** The password associated with the keychain item. */
   password: string;
+  /** Whether the credentials came from the TEE copy, only with the `teeCopy` option.
+   * @platform Android
+   */
+  usedTeeCopy?: boolean;
+  /** State of the TEE copy, only with the `teeCopy` option.
+   * @platform Android
+   */
+  teeCopyState?: TeeCopyState;
+  /** Where the item's own key lives, such as `STRONGBOX` or `TRUSTED_ENVIRONMENT`, only with the `teeCopy` option.
+   * @platform Android
+   */
+  keySecurityLevel?: string | null;
 } & Result;
 
 /**
@@ -179,4 +210,6 @@ export type KeychainDiagnostics = {
   stage?: 'begin' | 'update' | 'finish' | 'upgrade' | null;
   /** Whether the Keystore needs the user to authenticate first, Android 13 and later. */
   requiresUserAuthentication?: boolean;
+  /** State of the TEE copy, only for reads with the `teeCopy` option that looked for one. */
+  teeCopyState?: TeeCopyState;
 };

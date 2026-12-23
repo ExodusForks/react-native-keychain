@@ -162,7 +162,9 @@ class KeychainModule(
     prefsStorage = DataStorePrefsStorage(reactContext, coroutineScope)
     val aesCbc = CipherStorageKeystoreAesCbc(reactContext, useStrongBox)
     addCipherStorageToMap(aesCbc)
-    teeCopies = TeeCopies(prefsStorage, aesCbc) {
+    // The copies are made outside the mutex, so they need a cipher of their own
+    val teeCopyAesCbc = CipherStorageKeystoreAesCbc(reactContext, useStrongBox)
+    teeCopies = TeeCopies(prefsStorage, aesCbc, teeCopyAesCbc, coroutineScope, mutex) {
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
         reactContext.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
     }
@@ -255,7 +257,7 @@ class KeychainModule(
             alias, storage, username, password, level, promptInfo, mayReplaceKey = !hasExisting || oldStorageName != null
           )
           prefsStorage.storeEncryptedEntry(alias, result)
-          if (hadTeeCopy) teeCopies.removeKey(alias)
+          if (hadTeeCopy) teeCopies.removeUnusedKeys(alias)
           val results = Arguments.createMap()
           results.putString(Maps.SERVICE, alias)
           results.putString(Maps.STORAGE, storage.getCipherStorageName())
@@ -345,6 +347,7 @@ class KeychainModule(
             credentials.putString(Maps.KEY_SECURITY_LEVEL, storage.describeKey(alias).securityLevel)
           }
           promise.resolve(credentials)
+          teeCopyReport.startKeeping()
         } catch (e: KeyStoreAccessException) {
           Log.e(KEYCHAIN_MODULE, e.message!!)
           rejectWithDiagnostics(
@@ -438,7 +441,7 @@ class KeychainModule(
           (cipherStorage as? CipherStorageBase)?.getKeyStoreAndLoad()
           // Entry before keys: failing in between leaves keys with nothing to decrypt
           prefsStorage.removeEntry(alias)
-          teeCopies.removeKey(alias)
+          teeCopies.removeUnusedKeys(alias)
           cipherStorage?.removeKey(alias)
           promise.resolve(true)
         } catch (e: KeyStoreAccessException) {

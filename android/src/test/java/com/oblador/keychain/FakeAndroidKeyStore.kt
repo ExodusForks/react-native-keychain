@@ -18,6 +18,7 @@ import java.security.spec.KeySpec
 import java.util.Collections
 import java.util.Date
 import java.util.Enumeration
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.KeyGeneratorSpi
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactorySpi
@@ -33,12 +34,20 @@ object FakeAndroidKeyStore {
     var failOnUse: (() -> Throwable)? = null
     var failOnInfo: (() -> Throwable)? = null
 
+    private var uses = 0
+    private var onUse: (Int) -> Unit = {}
+
+    fun afterUses(count: Int, block: () -> Unit) {
+      onUse = { if (it == count) block() }
+    }
+
     override fun getAlgorithm() = "AES"
 
     override fun getFormat() = "RAW"
 
     override fun getEncoded(): ByteArray {
       failOnUse?.let { throw it() }
+      onUse(++uses)
       return bytes.clone()
     }
   }
@@ -47,7 +56,7 @@ object FakeAndroidKeyStore {
   const val TEE = KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT
   const val SOFTWARE = KeyProperties.SECURITY_LEVEL_SOFTWARE
 
-  val keys = LinkedHashMap<String, FakeKey>()
+  val keys: MutableMap<String, FakeKey> = ConcurrentHashMap()
 
   /** Level of keys generated without asking for StrongBox. */
   var regularLevel = TEE

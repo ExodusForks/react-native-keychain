@@ -84,7 +84,8 @@ export type GetOptions = {
    */
   rules?: SECURITY_RULES;
   /** Keep a second copy of the item under a key in the TEE when the item's own key is in StrongBox,
-   * and read the copy when the item can't be decrypted. The copy is made on a successful read.
+   * and read the copy when the item can't be decrypted. The copy is made in the background after a
+   * successful read, with one attempt per app process.
    * Only for `STORAGE_TYPE.AES_CBC`. Saving or resetting the item removes the copy with or without
    * this option.
    * @platform Android
@@ -131,13 +132,20 @@ export type Result = {
 /**
  * State of an item's TEE copy after a read:
  * - `none`: there is no copy, and a successful read found no need for one
- * - `created`: this read made the copy
- * - `valid`: a copy of the current item exists
- * - `stale`: the copy belonged to an older item and was not used
- * - `failed`: making or decrypting the copy failed; the next read tries again
+ * - `pending`: the copy is being made or checked in the background; a later read reports the outcome
+ * - `created`: this app process made the copy and decrypted it to the item's value
+ * - `valid`: this app process decrypted the copy, and compared it with the item if that was readable
+ * - `stale`: the item could not be read, and the copy belongs to an older item, so it was not used
+ * - `failed`: making, checking or reading the copy failed; the next app process tries again
  * @platform Android
  */
-export type TeeCopyState = 'none' | 'created' | 'valid' | 'stale' | 'failed';
+export type TeeCopyState =
+  | 'none'
+  | 'pending'
+  | 'created'
+  | 'valid'
+  | 'stale'
+  | 'failed';
 
 /**
  * User credentials returned by keychain functions.

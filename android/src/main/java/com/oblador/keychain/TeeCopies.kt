@@ -15,21 +15,35 @@ import com.oblador.keychain.cipherStorage.CipherStorage.EncryptionResult
 import com.oblador.keychain.exceptions.CryptoFailedException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Second encryption of an entry, under a TEE key of its own. */
 class TeeCopy(
   username: ByteArray,
   password: ByteArray,
   /** [hashOf] the entry this copy was made from. The copy is only good for that exact entry. */
-  val originalHash: String
+  val originalHash: String,
+  /** The key's alias, from [newKeyAlias]. */
+  val keyAlias: String
 ) : CipherResult<ByteArray>(username, password) {
   companion object {
     private const val KEY_ALIAS_PREFIX = "RN_KEYCHAIN_TEE_COPY:"
+    private const val UUID_LENGTH = 36
 
-    fun keyAliasFor(service: String): String = KEY_ALIAS_PREFIX + service
+    /** Every copy gets a new alias, so making one never touches the key of another. */
+    fun newKeyAlias(service: String): String = "$KEY_ALIAS_PREFIX${UUID.randomUUID()}:$service"
 
     fun isKeyAlias(alias: String): Boolean = alias.startsWith(KEY_ALIAS_PREFIX)
+
+    fun isKeyAliasOf(service: String, alias: String): Boolean =
+      isKeyAlias(alias) && alias.drop(KEY_ALIAS_PREFIX.length + UUID_LENGTH) == ":$service"
 
     /** SHA-256 over the cipher name and both ciphertexts, each prefixed with its length. */
     fun hashOf(entry: ResultSet): String {
@@ -47,6 +61,8 @@ class TeeCopy(
 interface TeeCopyCipher {
   fun describeKey(alias: String): CipherStorage.KeyDescription
 
+  fun getAllKeys(): Set<String>
+
   fun removeKey(alias: String)
 
   /** Generate a hardware-backed key outside StrongBox, or throw. */
@@ -62,20 +78,26 @@ class TeeCopyReport {
   var used = false
   var state: String? = null
 
+  /** Starts the work a successful read left for the background, if any. */
+  var startKeeping: () -> Unit = {}
+
   companion object {
-    /** No copy, and the entry's key does not call for one. */
+    /** No copy, and on a successful read no need for one. */
     const val NONE = "none"
 
-    /** This read made the copy. */
+    /** The copy is being made or checked in the background. */
+    const val PENDING = "pending"
+
+    /** This process made the copy and decrypted it to the original. */
     const val CREATED = "created"
 
-    /** A copy of the current entry exists. */
+    /** This process decrypted the copy, and compared it with the original if that could be read. */
     const val VALID = "valid"
 
-    /** The copy belongs to an older entry and was not used. */
+    /** The entry could not be read, and the copy belongs to an older entry, so it was not used. */
     const val STALE = "stale"
 
-    /** Making or decrypting the copy failed. */
+    /** Making, checking or reading the copy failed. */
     const val FAILED = "failed"
   }
 }
@@ -84,13 +106,27 @@ class TeeCopyReport {
  * Keeps a second, TEE-encrypted copy of entries whose key is in StrongBox and reads it when the
  * entry itself can't be decrypted. The entry and its key are never changed here.
  *
- * Callers hold the module's lock.
+ * Callers hold [lock]. Keystore work on a copy after a successful read runs outside it, with
+ * [keepingCipher], so a Keystore that hangs on the copy holds up no other call.
  */
 class TeeCopies(
   private val prefsStorage: PrefsStorageBase,
   private val cipher: TeeCopyCipher,
+  private val keepingCipher: TeeCopyCipher,
+  private val scope: CoroutineScope,
+  private val lock: Mutex,
   private val hasStrongBox: () -> Boolean
 ) {
+  private class Attempt(val hash: String) {
+    @Volatile var state = TeeCopyReport.PENDING
+  }
+
+  /** The one attempt this process makes to keep a copy of each service's current entry. */
+  private val attempts = ConcurrentHashMap<String, Attempt>()
+
+  /** Lets one copy be made or checked at a time. */
+  private val keeping = Mutex()
+
   /** Read with [readOriginal], falling back to the copy. Rethrows the original's error as is. */
   suspend fun read(
     service: String,
@@ -106,17 +142,21 @@ class TeeCopies(
       Log.w(LOG_TAG, "Read the TEE copy because the entry could not be decrypted", fail)
       return copy
     }
-    keepCopy(service, entry, original, report)
+    planKeeping(service, entry, original, report)
     return original
   }
 
-  /** Remove the copy's key. Call only once the copy itself is gone from the storage. */
-  fun removeKey(service: String) {
+  /** Remove the keys of the service's copies, except the one of the copy that is stored. */
+  fun removeUnusedKeys(service: String) = removeUnusedKeys(service, cipher)
+
+  private fun removeUnusedKeys(service: String, cipher: TeeCopyCipher) {
     try {
-      val alias = TeeCopy.keyAliasFor(service)
-      if (!prefsStorage.hasEntry(alias)) cipher.removeKey(alias)
+      val used = prefsStorage.getTeeCopy(service)?.keyAlias
+      cipher.getAllKeys()
+        .filter { TeeCopy.isKeyAliasOf(service, it) && it != used }
+        .forEach { cipher.removeKey(it) }
     } catch (fail: Throwable) {
-      Log.w(LOG_TAG, "Could not remove the key of a TEE copy", fail)
+      Log.w(LOG_TAG, "Could not remove the unused keys of TEE copies", fail)
     }
   }
 
@@ -131,7 +171,7 @@ class TeeCopies(
         report.state = TeeCopyReport.STALE
         return null
       }
-      val result = cipher.decryptCopy(TeeCopy.keyAliasFor(service), copy.username, copy.password)
+      val result = cipher.decryptCopy(copy.keyAlias, copy.username, copy.password)
       report.state = TeeCopyReport.VALID
       report.used = true
       result
@@ -142,31 +182,38 @@ class TeeCopies(
     }
   }
 
-  private fun keepCopy(
+  private fun planKeeping(
     service: String,
     entry: ResultSet,
     original: DecryptionResult,
     report: TeeCopyReport
   ) {
     try {
-      report.state = TeeCopyReport.NONE
-      val alias = TeeCopy.keyAliasFor(service)
       val hash = TeeCopy.hashOf(entry)
-      if (prefsStorage.hasTeeCopy(service)) {
-        val matches = prefsStorage.getTeeCopy(service)?.originalHash == hash
-        if (matches && cipher.describeKey(alias).exists != false) {
-          report.state = TeeCopyReport.VALID
-          return
-        }
-        report.state = TeeCopyReport.STALE
-        prefsStorage.removeTeeCopy(service)
-        removeKey(service)
+      val previous = attempts[service]
+      if (previous?.hash == hash) {
+        report.state = previous.state
+        return
       }
-      if (!needsCopy(service, entry) || prefsStorage.hasEntry(alias)) return
-      report.state = TeeCopyReport.FAILED
-      if (createCopy(service, alias, hash, original)) report.state = TeeCopyReport.CREATED
+      val needed = needsCopy(service, entry)
+      if (!needed && !prefsStorage.hasTeeCopy(service)) {
+        report.state = TeeCopyReport.NONE
+        return
+      }
+      val attempt = Attempt(hash)
+      attempts[service] = attempt
+      report.state = attempt.state
+      report.startKeeping = {
+        scope.launch(Dispatchers.IO) {
+          keeping.withLock {
+            val state = keep(service, hash, original, needed)
+            removeUnusedKeys(service, keepingCipher)
+            attempt.state = state
+          }
+        }
+      }
     } catch (fail: Throwable) {
-      Log.w(LOG_TAG, "Could not keep a TEE copy, the next read tries again", fail)
+      Log.w(LOG_TAG, "Could not look for a TEE copy", fail)
       report.state = TeeCopyReport.FAILED
     }
   }
@@ -183,38 +230,61 @@ class TeeCopies(
     }
   }
 
-  private fun createCopy(
+  private suspend fun keep(
     service: String,
-    alias: String,
     hash: String,
-    original: DecryptionResult
-  ): Boolean {
-    val copy = try {
-      cipher.removeKey(alias)
-      encryptAndVerify(alias, hash, original)
+    original: DecryptionResult,
+    needed: Boolean
+  ): String {
+    try {
+      val copy = prefsStorage.getTeeCopy(service)?.takeIf { it.originalHash == hash }
+      if (copy == null) {
+        lock.withLock { if (prefsStorage.hasTeeCopy(service)) prefsStorage.removeTeeCopy(service) }
+        if (!needed) return TeeCopyReport.NONE
+      } else {
+        val decrypted = decryptOrNull(copy)
+        // A copy that decrypts to something else is kept: it was compared with the entry when it
+        // was made, so the entry's key may be the wrong one now
+        if (decrypted != null) {
+          return if (isSame(decrypted, original)) TeeCopyReport.VALID else TeeCopyReport.FAILED
+        }
+        if (!needed) return TeeCopyReport.FAILED
+      }
+      val newCopy = encryptAndVerify(service, hash, original)
+      val stored = lock.withLock { prefsStorage.storeTeeCopy(service, newCopy) }
+      return if (stored) TeeCopyReport.CREATED else TeeCopyReport.FAILED
     } catch (fail: Throwable) {
-      removeKey(service)
-      throw fail
+      Log.w(LOG_TAG, "Could not keep a TEE copy, the next process tries again", fail)
+      return TeeCopyReport.FAILED
     }
-    // A write that throws may still have been committed, so the key stays in that case
-    val stored = prefsStorage.storeTeeCopy(service, copy)
-    if (!stored) removeKey(service)
-    return stored
   }
 
-  private fun encryptAndVerify(alias: String, hash: String, original: DecryptionResult): TeeCopy {
-    cipher.generateTeeKey(alias)
-    val level = cipher.describeKey(alias).securityLevel
+  private fun decryptOrNull(copy: TeeCopy): DecryptionResult? {
+    return try {
+      keepingCipher.decryptCopy(copy.keyAlias, copy.username, copy.password)
+    } catch (fail: Throwable) {
+      Log.w(LOG_TAG, "The TEE copy no longer decrypts, making a new one", fail)
+      null
+    }
+  }
+
+  private fun encryptAndVerify(service: String, hash: String, original: DecryptionResult): TeeCopy {
+    val alias = TeeCopy.newKeyAlias(service)
+    keepingCipher.generateTeeKey(alias)
+    val level = keepingCipher.describeKey(alias).securityLevel
     if (level != "TRUSTED_ENVIRONMENT" && level != "SECURE_HARDWARE") {
       throw CryptoFailedException("The key of the TEE copy is not in the TEE: $level")
     }
-    val encrypted = cipher.encryptCopy(alias, original.username, original.password)
-    val decrypted = cipher.decryptCopy(alias, encrypted.username, encrypted.password)
-    if (decrypted.username != original.username || decrypted.password != original.password) {
+    val encrypted = keepingCipher.encryptCopy(alias, original.username, original.password)
+    val decrypted = keepingCipher.decryptCopy(alias, encrypted.username, encrypted.password)
+    if (!isSame(decrypted, original)) {
       throw CryptoFailedException("The TEE copy does not decrypt to the original")
     }
-    return TeeCopy(encrypted.username, encrypted.password, hash)
+    return TeeCopy(encrypted.username, encrypted.password, hash, alias)
   }
+
+  private fun isSame(one: DecryptionResult, other: DecryptionResult): Boolean =
+    one.username == other.username && one.password == other.password
 
   companion object {
     private val LOG_TAG = TeeCopies::class.java.simpleName

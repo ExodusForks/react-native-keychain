@@ -16,6 +16,7 @@ import com.oblador.keychain.PrefsStorageBase.Companion.KEYCHAIN_DATA
 import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForCipherStorage
 import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForPassword
 import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForTeeCopyHash
+import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForTeeCopyKeyAlias
 import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForTeeCopyPassword
 import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForTeeCopyUsername
 import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForUsername
@@ -95,8 +96,9 @@ class DataStorePrefsStorage(
     val username = decodeOrNull(data[stringPreferencesKey(getKeyForTeeCopyUsername(service))])
     val password = decodeOrNull(data[stringPreferencesKey(getKeyForTeeCopyPassword(service))])
     val hash = data[stringPreferencesKey(getKeyForTeeCopyHash(service))]
-    if (username == null || password == null || hash == null) return null
-    return TeeCopy(username, password, hash)
+    val keyAlias = data[stringPreferencesKey(getKeyForTeeCopyKeyAlias(service))]
+    if (username == null || password == null || hash == null || keyAlias == null) return null
+    return TeeCopy(username, password, hash, keyAlias)
   }
 
   override fun storeTeeCopy(service: String, copy: TeeCopy): Boolean {
@@ -110,6 +112,7 @@ class DataStorePrefsStorage(
           it[stringPreferencesKey(getKeyForTeeCopyPassword(service))] =
             Base64.encodeToString(copy.password, Base64.DEFAULT)
           it[stringPreferencesKey(getKeyForTeeCopyHash(service))] = copy.originalHash
+          it[stringPreferencesKey(getKeyForTeeCopyKeyAlias(service))] = copy.keyAlias
         }
       }
     }
@@ -127,6 +130,7 @@ class DataStorePrefsStorage(
       stringPreferencesKey(getKeyForTeeCopyUsername(service)),
       stringPreferencesKey(getKeyForTeeCopyPassword(service)),
       stringPreferencesKey(getKeyForTeeCopyHash(service)),
+      stringPreferencesKey(getKeyForTeeCopyKeyAlias(service)),
     )
   }
 

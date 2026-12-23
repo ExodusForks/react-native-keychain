@@ -72,6 +72,10 @@ interface PrefsStorageBase {
       return "$service:tee-copy-hash"
     }
 
+    fun getKeyForTeeCopyKeyAlias(service: String): String {
+      return "$service:tee-copy-key-alias"
+    }
+
     fun isKeyForCipherStorage(key: String): Boolean {
       return key.endsWith(":c")
     }

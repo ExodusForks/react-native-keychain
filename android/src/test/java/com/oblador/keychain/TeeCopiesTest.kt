@@ -695,6 +695,50 @@ class TeeCopiesTest {
   }
 
   @Test
+  fun `switched off, a copy that does not decrypt to the entry is kept and checked again by the next process`() {
+    val failures = mapOf<String, (TeeCopy) -> Unit>(
+      "decrypts to something else" to { copy ->
+        val cipher = ReflectionHelpers.getField<TeeCopyCipher>(teeCopies, "cipher")
+        val other = cipher.encryptCopy(copy.keyAlias, USERNAME, "other")
+        storage.storeTeeCopy(SERVICE, TeeCopy(other.username, other.password, copy.originalHash, copy.keyAlias))
+      },
+      "does not decrypt" to { copy -> refuse(keys.getValue(copy.keyAlias)) },
+    )
+    for ((name, fail) in failures) {
+      saveWithKeyIn(STRONGBOX)
+      settledRead()
+      fail(storage.getTeeCopy(SERVICE)!!)
+      val before = prefs.snapshot()
+      val keysBefore = keys.toMap()
+
+      repeat(2) {
+        newProcess()
+        assertRead(read(teeCopy = false), used = false, state = "pending", level = "STRONGBOX")
+        awaitKeeping()
+        assertRead(read(teeCopy = false), used = false, state = "failed", level = "STRONGBOX")
+
+        assertEquals(name, before, prefs.snapshot())
+        assertEquals(name, keysBefore, keys.toMap())
+      }
+      reset()
+    }
+  }
+
+  @Test
+  fun `switched off, a copy of an older entry is removed, and switched back on a new one is made`() {
+    saveWithKeyIn(STRONGBOX)
+    settledRead()
+    overwriteEntryBehindTheCopy("newer")
+    newProcess()
+
+    assertRead(read(teeCopy = false), used = false, state = "pending", level = "STRONGBOX", password = "newer")
+    awaitKeeping()
+
+    assertNoCopy()
+    assertRead(settledRead(), used = false, state = "created", level = "STRONGBOX", password = "newer")
+  }
+
+  @Test
   fun `a value that is not a boolean counts as no option`() {
     saveWithKeyIn(STRONGBOX)
     for (value in listOf(null, "true")) {

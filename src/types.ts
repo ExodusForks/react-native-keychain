@@ -87,7 +87,8 @@ export type GetOptions = {
    * StrongBox. With any value, a read that can't decrypt the item uses a stored copy that matches it.
    * - `true`: after a successful read, make or check the copy in the background, once per app process.
    * - `false`: never make a copy; after a successful read of the item itself, remove the stored copy
-   *   and its key in the background.
+   *   and its key in the background, once per app process. A copy of this item that decrypts to
+   *   another value, or not at all, is kept.
    * - not set: neither make nor remove a copy.
    * Only for `STORAGE_TYPE.AES_CBC`. Saving or resetting the item removes the copy with or without
    * this option.

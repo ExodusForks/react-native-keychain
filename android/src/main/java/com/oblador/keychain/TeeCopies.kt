@@ -77,6 +77,10 @@ interface TeeCopyCipher {
 class TeeCopyReport {
   var used = false
   var state: String? = null
+  var keySecurityLevel: String? = null
+
+  /** The background work the read left, whose state replaces [state] once it is done. */
+  internal var attempt: TeeCopies.Attempt? = null
 
   /** Starts the work a successful read left for the background, if any. */
   var startKeeping: () -> Unit = {}
@@ -85,7 +89,7 @@ class TeeCopyReport {
     /** No copy, and on a successful read no need for one. */
     const val NONE = "none"
 
-    /** The copy is being made or checked in the background. */
+    /** The copy is being made, checked or removed in the background. */
     const val PENDING = "pending"
 
     /** This process made the copy and decrypted it to the original. */
@@ -97,10 +101,13 @@ class TeeCopyReport {
     /** The entry could not be read, and the copy belongs to an older entry, so it was not used. */
     const val STALE = "stale"
 
-    /** Making, checking or reading the copy failed. */
+    /** Making, checking, reading or removing the copy failed. */
     const val FAILED = "failed"
   }
 }
+
+/** What this process's reads found about the copy of one service. Holds fixed words only. */
+class TeeCopyStatus(val state: String?, val usedTeeCopy: Boolean, val keySecurityLevel: String?)
 
 /**
  * Keeps a second, TEE-encrypted copy of entries whose key is in StrongBox and reads it when the
@@ -117,20 +124,34 @@ class TeeCopies(
   private val lock: Mutex,
   private val hasStrongBox: () -> Boolean
 ) {
-  private class Attempt(val hash: String) {
+  internal class Attempt(val hash: String) {
     @Volatile var state = TeeCopyReport.PENDING
   }
+
+  private class Status(
+    val attempt: Attempt?,
+    val state: String?,
+    val usedTeeCopy: Boolean,
+    val keySecurityLevel: String?
+  )
 
   /** The one attempt this process makes to keep a copy of each service's current entry. */
   private val attempts = ConcurrentHashMap<String, Attempt>()
 
-  /** Lets one copy be made or checked at a time. */
+  /** What the last read of each service in this process found. */
+  private val statuses = ConcurrentHashMap<String, Status>()
+
+  /** Lets one copy be made, checked or removed at a time. */
   private val keeping = Mutex()
 
-  /** Read with [readOriginal], falling back to the copy. Rethrows the original's error as is. */
+  /**
+   * Read with [readOriginal], falling back to the copy. Rethrows the original's error as is. After a
+   * successful read, [keep] true keeps a copy, false removes it and null leaves it as it is.
+   */
   suspend fun read(
     service: String,
     entry: ResultSet,
+    keep: Boolean?,
     report: TeeCopyReport,
     readOriginal: suspend () -> DecryptionResult
   ): DecryptionResult {
@@ -138,12 +159,28 @@ class TeeCopies(
       readOriginal()
     } catch (fail: Throwable) {
       if (isUserAuthenticationOrCancel(fail)) throw fail
-      val copy = readCopy(service, entry, report) ?: throw fail
+      val copy = readCopy(service, entry, keep, report) ?: throw fail
       Log.w(LOG_TAG, "Read the TEE copy because the entry could not be decrypted", fail)
       return copy
     }
-    planKeeping(service, entry, original, report)
+    when (keep) {
+      true -> planKeeping(service, entry, original, report)
+      false -> planRemoval(service, entry, report)
+      null -> Unit
+    }
     return original
+  }
+
+  /** Remember what a read of the service found, for [status]. */
+  fun record(service: String, report: TeeCopyReport) {
+    val usedBefore = statuses[service]?.usedTeeCopy == true
+    statuses[service] = Status(report.attempt, report.state, report.used || usedBefore, report.keySecurityLevel)
+  }
+
+  /** What this process's reads of the service found, or null before the first one. */
+  fun status(service: String): TeeCopyStatus? {
+    val status = statuses[service] ?: return null
+    return TeeCopyStatus(status.attempt?.state ?: status.state, status.usedTeeCopy, status.keySecurityLevel)
   }
 
   /** Remove the keys of the service's copies, except the one of the copy that is stored. */
@@ -160,10 +197,15 @@ class TeeCopies(
     }
   }
 
-  private fun readCopy(service: String, entry: ResultSet, report: TeeCopyReport): DecryptionResult? {
+  private fun readCopy(
+    service: String,
+    entry: ResultSet,
+    keep: Boolean?,
+    report: TeeCopyReport
+  ): DecryptionResult? {
     return try {
       if (!prefsStorage.hasTeeCopy(service)) {
-        report.state = TeeCopyReport.NONE
+        if (keep != null) report.state = TeeCopyReport.NONE
         return null
       }
       val copy = prefsStorage.getTeeCopy(service)
@@ -192,6 +234,7 @@ class TeeCopies(
       val hash = TeeCopy.hashOf(entry)
       val previous = attempts[service]
       if (previous?.hash == hash) {
+        report.attempt = previous
         report.state = previous.state
         return
       }
@@ -202,6 +245,7 @@ class TeeCopies(
       }
       val attempt = Attempt(hash)
       attempts[service] = attempt
+      report.attempt = attempt
       report.state = attempt.state
       report.startKeeping = {
         scope.launch(Dispatchers.IO) {
@@ -215,6 +259,39 @@ class TeeCopies(
     } catch (fail: Throwable) {
       Log.w(LOG_TAG, "Could not look for a TEE copy", fail)
       report.state = TeeCopyReport.FAILED
+    }
+  }
+
+  private fun planRemoval(service: String, entry: ResultSet, report: TeeCopyReport) {
+    try {
+      attempts.remove(service)
+      if (!prefsStorage.hasTeeCopy(service)) {
+        report.state = TeeCopyReport.NONE
+        return
+      }
+      val hash = TeeCopy.hashOf(entry)
+      val attempt = Attempt(hash)
+      report.attempt = attempt
+      report.state = attempt.state
+      report.startKeeping = {
+        scope.launch(Dispatchers.IO) {
+          keeping.withLock { attempt.state = remove(service, hash) }
+        }
+      }
+    } catch (fail: Throwable) {
+      Log.w(LOG_TAG, "Could not look for a TEE copy", fail)
+      report.state = TeeCopyReport.FAILED
+    }
+  }
+
+  private suspend fun remove(service: String, hash: String): String {
+    return try {
+      val removed = lock.withLock { prefsStorage.removeTeeCopy(service, hash) }
+      removeUnusedKeys(service, keepingCipher)
+      if (removed) TeeCopyReport.NONE else TeeCopyReport.FAILED
+    } catch (fail: Throwable) {
+      Log.w(LOG_TAG, "Could not remove the TEE copy, the next read tries again", fail)
+      TeeCopyReport.FAILED
     }
   }
 
@@ -239,7 +316,7 @@ class TeeCopies(
     try {
       val copy = prefsStorage.getTeeCopy(service)?.takeIf { it.originalHash == hash }
       if (copy == null) {
-        lock.withLock { if (prefsStorage.hasTeeCopy(service)) prefsStorage.removeTeeCopy(service) }
+        lock.withLock { if (prefsStorage.hasTeeCopy(service)) prefsStorage.removeTeeCopy(service, hash) }
         if (!needed) return TeeCopyReport.NONE
       } else {
         val decrypted = decryptOrNull(copy)

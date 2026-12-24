@@ -119,10 +119,15 @@ class DataStorePrefsStorage(
     return stored
   }
 
-  override fun removeTeeCopy(service: String) {
+  override fun removeTeeCopy(service: String, originalHash: String): Boolean {
+    var removed = false
     callSuspendable {
-      prefs.edit { it.removeTeeCopyKeys(service) }
+      prefs.edit {
+        if (currentHash(it, service) == originalHash) it.removeTeeCopyKeys(service)
+        removed = teeCopyKeys(service).none { key -> key in it }
+      }
     }
+    return removed
   }
 
   private fun teeCopyKeys(service: String): List<Preferences.Key<String>> {

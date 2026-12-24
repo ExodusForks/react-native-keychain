@@ -69,6 +69,9 @@ class TeeCopiesTest {
   private val attempts: MutableMap<String, Any>
     get() = ReflectionHelpers.getField(teeCopies, "attempts")
 
+  private val statuses: MutableMap<String, Any>
+    get() = ReflectionHelpers.getField(teeCopies, "statuses")
+
   @Before
   fun setUp() {
     FakeAndroidKeyStore.install()
@@ -187,9 +190,10 @@ class TeeCopiesTest {
     assertTrue(hanging.await(10, TimeUnit.SECONDS))
 
     assertRead(read(), used = false, state = "pending", level = "STRONGBOX")
+    assertEquals("pending", status()?.get("teeCopyState"))
     FakeAndroidKeyStore.generate("other", TEE)
     save("other", service = "other")
-    assertRead(read(teeCopy = false, service = "other"), password = "other", service = "other")
+    assertRead(read(teeCopy = null, service = "other"), password = "other", service = "other")
     assertEquals(true, reset())
     release.countDown()
   }
@@ -253,10 +257,10 @@ class TeeCopiesTest {
     runBlocking {
       val copies = TeeCopies(storage, cipher, cipher, this, Mutex()) { true }
       val original: suspend () -> DecryptionResult = { DecryptionResult(USERNAME, PASSWORD) }
-      assertEquals(PASSWORD, copies.read(SERVICE, entry, report, original).password)
+      assertEquals(PASSWORD, copies.read(SERVICE, entry, true, report, original).password)
       report.startKeeping()
       coroutineContext.job.children.forEach { it.join() }
-      copies.read(SERVICE, entry, again, original)
+      copies.read(SERVICE, entry, true, again, original)
     }
 
     assertEquals("pending", report.state)
@@ -298,13 +302,17 @@ class TeeCopiesTest {
   }
 
   @Test
-  fun `the copy is not stored when the entry changed in the meantime`() {
+  fun `the copy is neither stored nor removed when the entry changed in the meantime`() {
     saveWithKeyIn(STRONGBOX)
     val before = TeeCopy.hashOf(storage.getEncryptedEntry(SERVICE)!!)
     save("newer")
 
     assertFalse(storage.storeTeeCopy(SERVICE, TeeCopy(byteArrayOf(1), byteArrayOf(2), before, "alias")))
     assertFalse(storage.hasTeeCopy(SERVICE))
+
+    settledRead()
+    assertFalse(storage.removeTeeCopy(SERVICE, before))
+    assertTrue(storage.hasTeeCopy(SERVICE))
   }
 
   @Test
@@ -332,7 +340,7 @@ class TeeCopiesTest {
     save("newer")
     assertEquals(writes + 1, prefs.writes)
     assertNoCopy()
-    assertRead(read(teeCopy = false), password = "newer")
+    assertRead(read(teeCopy = null), password = "newer")
   }
 
   @Test
@@ -347,6 +355,32 @@ class TeeCopiesTest {
     assertEquals(before, prefs.snapshot())
     assertSame(originalKey, keys.getValue(SERVICE))
     assertRead(read(), used = true, state = "valid", level = "STRONGBOX")
+  }
+
+  @Test
+  fun `a save that would not read back keeps the entry, the copy and the keys`() {
+    val failures = mapOf<String, (FakeAndroidKeyStore.FakeKey) -> String>(
+      "decryption refused" to { key -> key.afterUses(2) { refuse(key) }; "newer" },
+      "value changes" to { "newer\u0001" },
+    )
+    for ((name, fail) in failures) {
+      saveWithKeyIn(STRONGBOX)
+      settledRead()
+      val before = prefs.snapshot()
+      val keysBefore = keys.toMap()
+
+      rejection(save(fail(keys.getValue(SERVICE))))
+
+      assertEquals(name, before, prefs.snapshot())
+      assertEquals(name, keysBefore, keys.toMap())
+      assertEquals(name, PASSWORD, (read() as ReadableMap).getString("password"))
+      reset()
+    }
+
+    saveWithKeyIn(STRONGBOX)
+    val withoutCopy = keys.getValue(SERVICE)
+    withoutCopy.afterUses(2) { refuse(withoutCopy) }
+    assertEquals(SERVICE, (save("newer") as ReadableMap).getString("service"))
   }
 
   @Test
@@ -575,10 +609,12 @@ class TeeCopiesTest {
   @Test
   fun `rejects with the original error when the copy fails too`() {
     saveWithKeyIn(STRONGBOX)
+    val originalKey = refuse(keys.getValue(SERVICE))
+    val expected = rejection(read(teeCopy = null))
+    originalKey.failOnUse = null
     settledRead()
     val before = prefs.snapshot()
-    refuse(keys.getValue(SERVICE))
-    val expected = rejection(read(teeCopy = false))
+    refuse(originalKey)
     copyKeys().single().failOnUse = { IllegalStateException("copy") }
 
     val actual = rejection(read())
@@ -594,29 +630,72 @@ class TeeCopiesTest {
 
   // endregion
 
-  // region Option off
+  // region Option
 
   @Test
-  fun `without the option a read neither makes, uses nor removes a copy`() {
+  fun `without the option a read uses a stored copy but neither makes nor removes one`() {
     saveWithKeyIn(STRONGBOX)
     val before = prefs.snapshot()
-    val result = read(teeCopy = false) as ReadableMap
+    val result = read(teeCopy = null) as ReadableMap
     assertEquals(
       mapOf("service" to SERVICE, "username" to USERNAME, "password" to PASSWORD, "storage" to "KeystoreAESCBC"),
       result.toHashMap()
     )
+    val originalKey = refuse(keys.getValue(SERVICE))
+    assertFalse("teeCopyState" in rejection(read(teeCopy = null)).diagnostics)
+    awaitKeeping()
     assertEquals(before, prefs.snapshot())
     assertEquals(setOf(SERVICE), keys.keys)
 
+    originalKey.failOnUse = null
     settledRead()
     val withCopy = prefs.snapshot()
-    refuse(keys.getValue(SERVICE))
-    assertFalse("teeCopyState" in rejection(read(teeCopy = false)).diagnostics)
+    val keysWithCopy = keys.toMap()
+    newProcess()
+    assertEquals(result.toHashMap(), (read(teeCopy = null) as ReadableMap).toHashMap())
+    awaitKeeping()
     assertEquals(withCopy, prefs.snapshot())
+    refuse(originalKey)
+    assertRead(read(teeCopy = null), used = true, state = "valid", level = "STRONGBOX")
+    awaitKeeping()
+    assertEquals(withCopy, prefs.snapshot())
+    assertEquals(keysWithCopy, keys.toMap())
   }
 
   @Test
-  fun `a value that is not a boolean leaves the option off`() {
+  fun `switched off, a read of the entry removes the copy and its keys and makes none`() {
+    saveWithKeyIn(STRONGBOX)
+    settledRead()
+    FakeAndroidKeyStore.generate(TeeCopy.newKeyAlias(SERVICE), TEE)
+    newProcess()
+
+    assertRead(read(teeCopy = false), used = false, state = "pending", level = "STRONGBOX")
+    awaitKeeping()
+    assertNoCopy()
+
+    newProcess()
+    assertRead(read(teeCopy = false), used = false, state = "none", level = "STRONGBOX")
+    awaitKeeping()
+    assertNoCopy()
+  }
+
+  @Test
+  fun `switched off, a read that falls back to the copy keeps it`() {
+    saveWithKeyIn(STRONGBOX)
+    settledRead()
+    val before = prefs.snapshot()
+    val keysBefore = keys.toMap()
+    refuse(keys.getValue(SERVICE))
+
+    assertRead(read(teeCopy = false), used = true, state = "valid", level = "STRONGBOX")
+    awaitKeeping()
+
+    assertEquals(before, prefs.snapshot())
+    assertEquals(keysBefore, keys.toMap())
+  }
+
+  @Test
+  fun `a value that is not a boolean counts as no option`() {
     saveWithKeyIn(STRONGBOX)
     for (value in listOf(null, "true")) {
       val result = call { module.getGenericPasswordForOptions(options(SERVICE, "teeCopy" to value), it) }
@@ -637,6 +716,44 @@ class TeeCopiesTest {
 
   // endregion
 
+  // region Status
+
+  @Test
+  fun `the status tells what this process's reads found, even while the Keystore hangs`() {
+    saveWithKeyIn(STRONGBOX)
+    assertEquals(null, status())
+
+    val reached = CountDownLatch(1)
+    val release = CountDownLatch(1)
+    FakeAndroidKeyStore.onGenerated = { if (it.level == TEE) { reached.countDown(); release.await() } }
+    read()
+    assertTrue(reached.await(10, TimeUnit.SECONDS))
+    assertEquals(expectedStatus("pending", used = false), status())
+    release.countDown()
+    awaitKeeping()
+    assertEquals(expectedStatus("created", used = false), status())
+
+    newProcess()
+    settledRead()
+    assertEquals(expectedStatus("valid", used = false), status())
+
+    val originalKey = refuse(keys.getValue(SERVICE))
+    read()
+    assertEquals(expectedStatus("valid", used = true), status())
+
+    originalKey.failOnUse = null
+    read()
+    assertEquals(expectedStatus("valid", used = true), status())
+
+    refuse(originalKey)
+    copyKeys().single().failOnUse = { IllegalStateException("copy") }
+    rejection(read())
+    assertEquals(expectedStatus("failed", used = true), status())
+    assertEquals(null, status("other"))
+  }
+
+  // endregion
+
   private fun saveWithKeyIn(level: Int) {
     FakeAndroidKeyStore.generate(SERVICE, level)
     save(PASSWORD)
@@ -645,12 +762,18 @@ class TeeCopiesTest {
   private fun save(password: String, service: String = SERVICE): Any? =
     call { module.setGenericPasswordForOptions(options(service), USERNAME, password, it) }
 
-  private fun read(teeCopy: Boolean = true, service: String = SERVICE): Any? {
-    val options = if (teeCopy) options(service, "teeCopy" to true) else options(service)
+  private fun read(teeCopy: Boolean? = true, service: String = SERVICE): Any? {
+    val options = if (teeCopy != null) options(service, "teeCopy" to teeCopy) else options(service)
     return call { module.getGenericPasswordForOptions(options, it) }
   }
 
   private fun reset(): Any? = call { module.resetGenericPasswordForOptions(options(SERVICE), it) }
+
+  private fun status(service: String = SERVICE): Map<String, Any?>? =
+    (call { module.getTeeCopyStatus(service, it) } as ReadableMap?)?.toHashMap()
+
+  private fun expectedStatus(state: String, used: Boolean): Map<String, Any?> =
+    mapOf("teeCopyState" to state, "usedTeeCopy" to used, "keySecurityLevel" to "STRONGBOX")
 
   private fun options(service: String, vararg extra: Pair<String, Any?>): ReadableMap =
     toJavaOnlyMap(
@@ -718,13 +841,17 @@ class TeeCopiesTest {
 
   private fun awaitKeeping() {
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-    while (attempts.values.any { ReflectionHelpers.getField<String>(it, "state") == "pending" }) {
+    val work = { attempts.values + statuses.values.mapNotNull { ReflectionHelpers.getField<Any?>(it, "attempt") } }
+    while (work().any { ReflectionHelpers.getField<String>(it, "state") == "pending" }) {
       assertTrue("The copy is still pending", System.nanoTime() < deadline)
       Thread.sleep(5)
     }
   }
 
-  private fun newProcess() = attempts.clear()
+  private fun newProcess() {
+    attempts.clear()
+    statuses.clear()
+  }
 
   private fun rejection(result: Any?): Rejection =
     result as? Rejection ?: throw AssertionError("The call was not rejected")

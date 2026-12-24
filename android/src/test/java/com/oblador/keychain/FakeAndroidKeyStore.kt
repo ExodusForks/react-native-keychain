@@ -38,7 +38,8 @@ object FakeAndroidKeyStore {
     private var onUse: (Int) -> Unit = {}
 
     fun afterUses(count: Int, block: () -> Unit) {
-      onUse = { if (it == count) block() }
+      val start = uses
+      onUse = { if (it == start + count) block() }
     }
 
     override fun getAlgorithm() = "AES"

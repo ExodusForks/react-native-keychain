@@ -32,7 +32,11 @@ interface PrefsStorageBase {
   /** Store the copy if the current entry still has its hash, checked in the same transaction. */
   fun storeTeeCopy(service: String, copy: TeeCopy): Boolean
 
-  fun removeTeeCopy(service: String)
+  /**
+   * Remove the TEE copy if the current entry still has this hash, checked in the same transaction.
+   * Returns whether no copy is left.
+   */
+  fun removeTeeCopy(service: String, originalHash: String): Boolean
 
   /**
    * List all types of cipher which are involved in en/decryption of the data stored herein.

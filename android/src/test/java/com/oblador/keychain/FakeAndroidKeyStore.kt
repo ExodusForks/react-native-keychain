@@ -30,6 +30,7 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter
 object FakeAndroidKeyStore {
   class FakeKey(val alias: String, val level: Int, private val bytes: ByteArray) : SecretKey {
     var userAuthenticationRequired = false
+    var listed = true
     var failOnLoad: (() -> Throwable)? = null
     var failOnUse: (() -> Throwable)? = null
     var failOnInfo: (() -> Throwable)? = null
@@ -145,7 +146,8 @@ object FakeAndroidKeyStore {
       keys.remove(alias)
     }
 
-    override fun engineAliases(): Enumeration<String> = Collections.enumeration(keys.keys.toList())
+    override fun engineAliases(): Enumeration<String> =
+      Collections.enumeration(keys.values.filter { it.listed }.map { it.alias })
 
     override fun engineContainsAlias(alias: String) = keys.containsKey(alias)
 

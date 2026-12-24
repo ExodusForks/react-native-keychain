@@ -371,10 +371,11 @@ class TeeCopies(
   }
 
   private fun isKeyGone(copy: TeeCopy, fail: Throwable): Boolean {
-    if (generateSequence(fail) { it.cause }.take(MAX_CAUSES).any { it is KeyPermanentlyInvalidatedException }) {
-      return true
-    }
-    if (keepingCipher.describeKey(copy.keyAlias).exists != false) return false
+    val invalidated =
+      generateSequence(fail) { it.cause }.take(MAX_CAUSES).any { it is KeyPermanentlyInvalidatedException }
+    // Before API 31 the Keystore also reports other errors as an invalidated key
+    if (invalidated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return true
+    if (!invalidated && keepingCipher.describeKey(copy.keyAlias).exists != false) return false
     // Before API 31 a Keystore that can't be reached reports every key as missing and lists none
     val keys = keepingCipher.getAllKeys()
     return keys.isNotEmpty() && copy.keyAlias !in keys

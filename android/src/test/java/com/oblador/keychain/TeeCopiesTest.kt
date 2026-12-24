@@ -483,6 +483,30 @@ class TeeCopiesTest {
   }
 
   @Test
+  @Config(sdk = [30])
+  fun `before API 31 an invalidated copy key counts as gone only once the Keystore no longer lists it`() {
+    saveWithKeyIn(STRONGBOX)
+    settledRead()
+    val before = prefs.snapshot()
+    val keysBefore = keys.toMap()
+    val copyKey = copyKeys().single()
+    copyKey.failOnUse = { KeyPermanentlyInvalidatedException() }
+    newProcess()
+
+    assertRead(settledRead(), used = false, state = "failed", level = "SECURE_HARDWARE")
+    assertEquals(before, prefs.snapshot())
+    assertEquals(keysBefore, keys.toMap())
+
+    copyKey.listed = false
+    newProcess()
+
+    assertRead(settledRead(), used = false, state = "created", level = "SECURE_HARDWARE")
+    assertNotEquals(copyKey.alias, storage.getTeeCopy(SERVICE)!!.keyAlias)
+    refuse(keys.getValue(SERVICE))
+    assertRead(read(), used = true, state = "valid", level = "SECURE_HARDWARE")
+  }
+
+  @Test
   fun `a copy that does not decrypt while its key is there is kept and checked again by the next process`() {
     val failures = mapOf<String, (FakeAndroidKeyStore.FakeKey) -> Unit>(
       "does not load" to { key -> key.failOnLoad = { UnrecoverableKeyException() } },

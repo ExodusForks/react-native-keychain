@@ -23,6 +23,7 @@ import com.oblador.keychain.FakeAndroidKeyStore.keystoreError
 import com.oblador.keychain.cipherStorage.CipherStorage.DecryptionResult
 import com.oblador.keychain.cipherStorage.CipherStorage.EncryptionResult
 import com.oblador.keychain.cipherStorage.CipherStorage.KeyDescription
+import com.oblador.keychain.exceptions.KeyStoreAccessException
 import java.io.IOException
 import java.lang.reflect.Proxy
 import java.security.ProviderException
@@ -459,11 +460,10 @@ class TeeCopiesTest {
   }
 
   @Test
-  fun `a copy that no longer decrypts is made again under a new key`() {
+  fun `a copy whose key is gone is made again under a new key`() {
     val failures = mapOf<String, (FakeAndroidKeyStore.FakeKey) -> Unit>(
       "missing" to { key -> keys.remove(key.alias) },
-      "does not load" to { key -> key.failOnLoad = { UnrecoverableKeyException() } },
-      "refused" to { key -> refuse(key) },
+      "invalidated" to { key -> key.failOnUse = { KeyPermanentlyInvalidatedException() } },
     )
     for ((name, fail) in failures) {
       saveWithKeyIn(STRONGBOX)
@@ -483,11 +483,76 @@ class TeeCopiesTest {
   }
 
   @Test
-  fun `a copy that fails its check stays until a new one is stored`() {
+  fun `a copy that does not decrypt while its key is there is kept and checked again by the next process`() {
+    val failures = mapOf<String, (FakeAndroidKeyStore.FakeKey) -> Unit>(
+      "does not load" to { key -> key.failOnLoad = { UnrecoverableKeyException() } },
+      "refused" to { key -> refuse(key) },
+      "always transient" to { key ->
+        key.failOnUse = { ProviderException(keystoreError(SECURE_HW_COMMUNICATION_FAILED, "busy")) }
+      },
+    )
+    for ((name, fail) in failures) {
+      saveWithKeyIn(STRONGBOX)
+      settledRead()
+      val copyKey = copyKeys().single()
+      fail(copyKey)
+      val before = prefs.snapshot()
+      val keysBefore = keys.toMap()
+
+      repeat(2) {
+        newProcess()
+        assertRead(read(), used = false, state = "pending", level = "STRONGBOX")
+        awaitKeeping()
+        assertRead(read(), used = false, state = "failed", level = "STRONGBOX")
+
+        assertEquals(name, before, prefs.snapshot())
+        assertEquals(name, keysBefore, keys.toMap())
+      }
+      copyKey.failOnLoad = null
+      copyKey.failOnUse = null
+      newProcess()
+      assertRead(settledRead(), used = false, state = "valid", level = "STRONGBOX")
+      reset()
+    }
+  }
+
+  @Test
+  fun `a copy is kept while the Keystore misreports its key as missing`() {
+    for ((name, unreachable) in mapOf("unreachable" to true, "one lookup misses the key" to false)) {
+      saveWithKeyIn(STRONGBOX)
+      settledRead()
+      val before = prefs.snapshot()
+      val keysBefore = keys.toMap()
+      val missing = if (unreachable) keysBefore.keys else setOf(copyKeys().single().alias)
+      val keeping = ReflectionHelpers.getField<TeeCopyCipher>(teeCopies, "keepingCipher")
+      ReflectionHelpers.setField(teeCopies, "keepingCipher", object : TeeCopyCipher by keeping {
+        override fun getAllKeys() = if (unreachable) emptySet() else keeping.getAllKeys()
+
+        override fun describeKey(alias: String) =
+          if (alias in missing) KeyDescription(exists = false) else keeping.describeKey(alias)
+
+        override fun decryptCopy(alias: String, username: ByteArray, password: ByteArray) =
+          if (alias in missing) throw KeyStoreAccessException("No key found for alias: $alias")
+          else keeping.decryptCopy(alias, username, password)
+      })
+      newProcess()
+
+      assertRead(settledRead(), used = false, state = "failed", level = "STRONGBOX")
+
+      assertEquals(name, before, prefs.snapshot())
+      assertEquals(name, keysBefore, keys.toMap())
+      ReflectionHelpers.setField(teeCopies, "keepingCipher", keeping)
+      reset()
+    }
+  }
+
+  @Test
+  fun `a copy whose key is gone stays until a new one is stored`() {
     saveWithKeyIn(STRONGBOX)
     settledRead()
     val before = prefs.snapshot()
-    val copyKey = refuse(copyKeys().single())
+    val copyKey = copyKeys().single()
+    copyKey.failOnUse = { KeyPermanentlyInvalidatedException() }
     FakeAndroidKeyStore.failOnGenerate = { ProviderException("no key") }
     newProcess()
 

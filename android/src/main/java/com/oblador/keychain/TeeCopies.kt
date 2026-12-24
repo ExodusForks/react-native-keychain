@@ -3,6 +3,7 @@ package com.oblador.keychain
 import android.annotation.SuppressLint
 import android.os.Build
 import android.security.KeyStoreException
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.UserNotAuthenticatedException
 import android.util.Base64
 import android.util.Log
@@ -337,7 +338,13 @@ class TeeCopies(
         lock.withLock { if (prefsStorage.hasTeeCopy(service)) prefsStorage.removeTeeCopy(service, hash) }
         if (!needed) return TeeCopyReport.NONE
       } else {
-        val decrypted = decryptOrNull(copy)
+        val decrypted = try {
+          keepingCipher.decryptCopy(copy.keyAlias, copy.username, copy.password)
+        } catch (fail: Throwable) {
+          if (!isKeyGone(copy, fail)) throw fail
+          Log.w(LOG_TAG, "The key of the TEE copy is gone", fail)
+          null
+        }
         // A copy that decrypts to something else is kept: it was compared with the entry when it
         // was made, so the entry's key may be the wrong one now
         if (decrypted != null) {
@@ -361,6 +368,16 @@ class TeeCopies(
       Log.w(LOG_TAG, "The TEE copy no longer decrypts", fail)
       null
     }
+  }
+
+  private fun isKeyGone(copy: TeeCopy, fail: Throwable): Boolean {
+    if (generateSequence(fail) { it.cause }.take(MAX_CAUSES).any { it is KeyPermanentlyInvalidatedException }) {
+      return true
+    }
+    if (keepingCipher.describeKey(copy.keyAlias).exists != false) return false
+    // Before API 31 a Keystore that can't be reached reports every key as missing and lists none
+    val keys = keepingCipher.getAllKeys()
+    return keys.isNotEmpty() && copy.keyAlias !in keys
   }
 
   private fun encryptAndVerify(service: String, hash: String, original: DecryptionResult): TeeCopy {

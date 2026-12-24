@@ -211,15 +211,16 @@ abstract class CipherStorageBase(
         )
       }
 
-      val securityLevel = try {
-        describeSecurityLevel(getKeyInfo(key))
+      val keyInfo = try {
+        getKeyInfo(key)
       } catch (ignored: Throwable) {
-        KEY_UNREADABLE
+        null
       }
       CipherStorage.KeyDescription(
         exists = true,
-        securityLevel = securityLevel,
-        createdAt = keyCreationTime(keyStore, safeAlias)
+        securityLevel = keyInfo?.let { describeSecurityLevel(it) } ?: KEY_UNREADABLE,
+        createdAt = keyCreationTime(keyStore, safeAlias),
+        userAuthenticationRequired = keyInfo?.isUserAuthenticationRequired
       )
     } catch (ignored: Throwable) {
       CipherStorage.KeyDescription(exists = null)

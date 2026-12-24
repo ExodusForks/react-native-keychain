@@ -83,6 +83,15 @@ dependencies {
   implementation("androidx.datastore:datastore-preferences:1.1.1")
 }
 
+if (file("$projectDir/src/test").exists()) {
+  android.testOptions.unitTests.includeAndroidResources = true
+
+  dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.12.2'
+  }
+}
+
 if (isNewArchitectureEnabled()) {
   react {
     jsRootDir = file("../src/")

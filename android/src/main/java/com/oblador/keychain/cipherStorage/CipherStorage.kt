@@ -44,7 +44,9 @@ interface CipherStorage {
     /** Where the key lives, such as `STRONGBOX`, or `UNREADABLE` when it exists but won't load. */
     val securityLevel: String? = null,
     /** When the key was created, in epoch milliseconds, or null when the Keystore does not say. */
-    val createdAt: Long? = null
+    val createdAt: Long? = null,
+    /** Whether the key needs the user to authenticate, or null when the key's info can't be read. */
+    val userAuthenticationRequired: Boolean? = null
   )
 
   // endregion

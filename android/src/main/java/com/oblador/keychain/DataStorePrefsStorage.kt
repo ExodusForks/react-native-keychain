@@ -5,6 +5,7 @@ import android.util.Base64
 import androidx.datastore.core.DataMigration
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.SharedPreferencesMigration
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -14,6 +15,10 @@ import com.oblador.keychain.KeychainModule.KnownCiphers
 import com.oblador.keychain.PrefsStorageBase.Companion.KEYCHAIN_DATA
 import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForCipherStorage
 import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForPassword
+import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForTeeCopyHash
+import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForTeeCopyKeyAlias
+import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForTeeCopyPassword
+import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForTeeCopyUsername
 import com.oblador.keychain.PrefsStorageBase.Companion.getKeyForUsername
 import com.oblador.keychain.PrefsStorageBase.Companion.isKeyForCipherStorage
 import com.oblador.keychain.PrefsStorageBase.ResultSet
@@ -59,6 +64,7 @@ class DataStorePrefsStorage(
         it.remove(keyForUsername)
         it.remove(keyForPassword)
         it.remove(keyForCipherStorage)
+        it.removeTeeCopyKeys(service)
       }
     }
   }
@@ -75,7 +81,81 @@ class DataStorePrefsStorage(
         it[keyForUsername] = Base64.encodeToString(encryptionResult.username, Base64.DEFAULT)
         it[keyForPassword] = Base64.encodeToString(encryptionResult.password, Base64.DEFAULT)
         it[keyForCipherStorage] = encryptionResult.cipherName
+        it.removeTeeCopyKeys(service)
       }
+    }
+  }
+
+  override fun hasTeeCopy(service: String): Boolean {
+    val data = prefsData
+    return teeCopyKeys(service).any { it in data }
+  }
+
+  override fun getTeeCopy(service: String): TeeCopy? {
+    val data = prefsData
+    val username = decodeOrNull(data[stringPreferencesKey(getKeyForTeeCopyUsername(service))])
+    val password = decodeOrNull(data[stringPreferencesKey(getKeyForTeeCopyPassword(service))])
+    val hash = data[stringPreferencesKey(getKeyForTeeCopyHash(service))]
+    val keyAlias = data[stringPreferencesKey(getKeyForTeeCopyKeyAlias(service))]
+    if (username == null || password == null || hash == null || keyAlias == null) return null
+    return TeeCopy(username, password, hash, keyAlias)
+  }
+
+  override fun storeTeeCopy(service: String, copy: TeeCopy): Boolean {
+    var stored = false
+    callSuspendable {
+      prefs.edit {
+        stored = currentHash(it, service) == copy.originalHash
+        if (stored) {
+          it[stringPreferencesKey(getKeyForTeeCopyUsername(service))] =
+            Base64.encodeToString(copy.username, Base64.DEFAULT)
+          it[stringPreferencesKey(getKeyForTeeCopyPassword(service))] =
+            Base64.encodeToString(copy.password, Base64.DEFAULT)
+          it[stringPreferencesKey(getKeyForTeeCopyHash(service))] = copy.originalHash
+          it[stringPreferencesKey(getKeyForTeeCopyKeyAlias(service))] = copy.keyAlias
+        }
+      }
+    }
+    return stored
+  }
+
+  override fun removeTeeCopy(service: String, originalHash: String): Boolean {
+    var removed = false
+    callSuspendable {
+      prefs.edit {
+        if (currentHash(it, service) == originalHash) it.removeTeeCopyKeys(service)
+        removed = teeCopyKeys(service).none { key -> key in it }
+      }
+    }
+    return removed
+  }
+
+  private fun teeCopyKeys(service: String): List<Preferences.Key<String>> {
+    return listOf(
+      stringPreferencesKey(getKeyForTeeCopyUsername(service)),
+      stringPreferencesKey(getKeyForTeeCopyPassword(service)),
+      stringPreferencesKey(getKeyForTeeCopyHash(service)),
+      stringPreferencesKey(getKeyForTeeCopyKeyAlias(service)),
+    )
+  }
+
+  private fun MutablePreferences.removeTeeCopyKeys(service: String) {
+    teeCopyKeys(service).forEach { remove(it) }
+  }
+
+  private fun currentHash(data: Preferences, service: String): String? {
+    val username = decodeOrNull(data[stringPreferencesKey(getKeyForUsername(service))])
+    val password = decodeOrNull(data[stringPreferencesKey(getKeyForPassword(service))])
+    val cipherStorageName = data[stringPreferencesKey(getKeyForCipherStorage(service))]
+    if (username == null || password == null || cipherStorageName == null) return null
+    return TeeCopy.hashOf(ResultSet(cipherStorageName, username, password))
+  }
+
+  private fun decodeOrNull(encoded: String?): ByteArray? {
+    return try {
+      encoded?.let { Base64.decode(it, Base64.DEFAULT) }
+    } catch (e: IllegalArgumentException) {
+      null
     }
   }
 

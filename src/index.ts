@@ -11,6 +11,7 @@ import {
 import type {
   Result,
   UserCredentials,
+  TeeCopyStatus,
   SharedWebCredentials,
   GetOptions,
   BaseOptions,
@@ -357,6 +358,31 @@ export function getSecurityLevel(
   return RNKeychainManager.getSecurityLevel(options);
 }
 
+/**
+ * Reports what the reads of an item in this app process found about its TEE copy. Never returns
+ * the item's values or error texts.
+ *
+ * @platform Android
+ *
+ * @param {string} service - The service or server name of the item.
+ *
+ * @returns {Promise<TeeCopyStatus | null>} Resolves to the status, or `null` before the first read of the item in this app process and on other platforms.
+ *
+ * @example
+ * ```typescript
+ * const status = await Keychain.getTeeCopyStatus('service');
+ * console.log('TEE copy state:', status?.teeCopyState);
+ * ```
+ */
+export function getTeeCopyStatus(
+  service: string
+): Promise<TeeCopyStatus | null> {
+  if (!RNKeychainManager.getTeeCopyStatus) {
+    return Promise.resolve(null);
+  }
+  return RNKeychainManager.getTeeCopyStatus(service);
+}
+
 export * from './enums';
 export * from './types';
 /** @ignore */
@@ -369,6 +395,7 @@ export default {
   STORAGE_TYPE,
   SECURITY_RULES,
   getSecurityLevel,
+  getTeeCopyStatus,
   canImplyAuthentication,
   getSupportedBiometryType,
   setInternetCredentials,

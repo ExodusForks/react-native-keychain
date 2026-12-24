@@ -1,5 +1,6 @@
 package com.oblador.keychain
 
+import android.content.pm.PackageManager
 import android.os.Build
 import android.text.TextUtils
 import android.util.Log
@@ -12,6 +13,7 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.bridge.ReadableType
 import com.facebook.react.module.annotations.ReactModule
 import com.oblador.keychain.cipherStorage.CipherStorage
 import com.oblador.keychain.cipherStorage.CipherStorage.DecryptionResult
@@ -87,6 +89,9 @@ class KeychainModule(
       const val USERNAME = "username"
       const val PASSWORD = "password"
       const val STORAGE = "storage"
+      const val TEE_COPY = "teeCopy"
+      const val USED_TEE_COPY = "usedTeeCopy"
+      const val KEY_SECURITY_LEVEL = "keySecurityLevel"
     }
   }
 
@@ -138,6 +143,9 @@ class KeychainModule(
   /** Shared preferences storage. */
   private val prefsStorage: PrefsStorageBase
 
+  /** TEE copies of entries whose key is in StrongBox. */
+  private val teeCopies: TeeCopies
+
   /** Launches a coroutine to perform non-blocking UI operations */
   private val coroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
@@ -152,7 +160,14 @@ class KeychainModule(
   /** Default constructor. */
   init {
     prefsStorage = DataStorePrefsStorage(reactContext, coroutineScope)
-    addCipherStorageToMap(CipherStorageKeystoreAesCbc(reactContext, useStrongBox))
+    val aesCbc = CipherStorageKeystoreAesCbc(reactContext, useStrongBox)
+    addCipherStorageToMap(aesCbc)
+    // The copies are made outside the mutex, so they need a cipher of their own
+    val teeCopyAesCbc = CipherStorageKeystoreAesCbc(reactContext, useStrongBox)
+    teeCopies = TeeCopies(prefsStorage, aesCbc, teeCopyAesCbc, coroutineScope, mutex) {
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+        reactContext.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+    }
     // addCipherStorageToMap(CipherStorageKeystoreAesGcm(reactContext, false))
     // addCipherStorageToMap(CipherStorageKeystoreAesGcm(reactContext, true))
 
@@ -228,6 +243,7 @@ class KeychainModule(
           throwIfInsufficientLevel(storage, level)
           val promptInfo = getPromptInfo(options)
           val hasExisting = prefsStorage.hasEntry(alias)
+          val hadTeeCopy = prefsStorage.hasTeeCopy(alias)
           val oldStorageName =
             prefsStorage.getCipherStorageName(alias)?.takeIf { it != storage.getCipherStorageName() }
           if (oldStorageName != null) {
@@ -240,7 +256,11 @@ class KeychainModule(
           val result = encryptToResult(
             alias, storage, username, password, level, promptInfo, mayReplaceKey = !hasExisting || oldStorageName != null
           )
+          if (hadTeeCopy && hasExisting && oldStorageName == null && storage.getCipherStorageName() == KnownCiphers.AES_CBC) {
+            throwIfNotDecrypting(alias, storage, result, username, password, promptInfo)
+          }
           prefsStorage.storeEncryptedEntry(alias, result)
+          if (hadTeeCopy) teeCopies.removeUnusedKeys(alias)
           val results = Arguments.createMap()
           results.putString(Maps.SERVICE, alias)
           results.putString(Maps.STORAGE, storage.getCipherStorageName())
@@ -296,6 +316,7 @@ class KeychainModule(
     coroutineScope.launch {
       mutex.withLock {
         var cipher: CipherStorage? = null
+        val teeCopyReport = TeeCopyReport()
         try {
           val resultSet = prefsStorage.getEncryptedEntry(alias)
           if (resultSet == null) {
@@ -307,29 +328,41 @@ class KeychainModule(
           val rules = getSecurityRulesOrDefault(options)
           val promptInfo = getPromptInfo(options)
 
-          cipher = getCipherStorageByName(storageName)
+          val storage = getCipherStorageByName(storageName)
             ?: throw CryptoFailedException("Unknown cipher storage: $storageName")
-          val decryptionResult = decryptCredentials(alias, cipher, resultSet, rules, promptInfo)
+          cipher = storage
+          val teeCopy = getTeeCopyOrDefault(options)
+          val decryptionResult = teeCopies.read(alias, resultSet, teeCopy, teeCopyReport) {
+            decryptCredentials(alias, storage, resultSet, rules, promptInfo)
+          }
           val credentials = Arguments.createMap()
           credentials.putString(Maps.SERVICE, alias)
           credentials.putString(Maps.USERNAME, decryptionResult.username)
           credentials.putString(Maps.PASSWORD, decryptionResult.password)
-          credentials.putString(Maps.STORAGE, cipher.getCipherStorageName())
+          credentials.putString(Maps.STORAGE, storage.getCipherStorageName())
+          if (teeCopy != null || teeCopyReport.used) {
+            teeCopyReport.keySecurityLevel = storage.describeKey(alias).securityLevel
+            credentials.putBoolean(Maps.USED_TEE_COPY, teeCopyReport.used)
+            credentials.putString(KeychainDiagnostics.TEE_COPY_STATE, teeCopyReport.state)
+            credentials.putString(Maps.KEY_SECURITY_LEVEL, teeCopyReport.keySecurityLevel)
+          }
+          teeCopies.record(alias, teeCopyReport)
           promise.resolve(credentials)
+          teeCopyReport.startKeeping()
         } catch (e: KeyStoreAccessException) {
           Log.e(KEYCHAIN_MODULE, e.message!!)
           rejectWithDiagnostics(
-            promise, Errors.E_KEYSTORE_ACCESS_ERROR, e, KeychainDiagnostics.OPERATION_READ, cipher, alias
+            promise, Errors.E_KEYSTORE_ACCESS_ERROR, e, KeychainDiagnostics.OPERATION_READ, cipher, alias, teeCopyReport
           )
         } catch (e: CryptoFailedException) {
           Log.e(KEYCHAIN_MODULE, e.message!!)
           rejectWithDiagnostics(
-            promise, Errors.E_CRYPTO_FAILED, e, KeychainDiagnostics.OPERATION_READ, cipher, alias
+            promise, Errors.E_CRYPTO_FAILED, e, KeychainDiagnostics.OPERATION_READ, cipher, alias, teeCopyReport
           )
         } catch (fail: Throwable) {
           Log.e(KEYCHAIN_MODULE, fail.message, fail)
           rejectWithDiagnostics(
-            promise, Errors.E_UNKNOWN_ERROR, fail, KeychainDiagnostics.OPERATION_READ, cipher, alias
+            promise, Errors.E_UNKNOWN_ERROR, fail, KeychainDiagnostics.OPERATION_READ, cipher, alias, teeCopyReport
           )
         }
       }
@@ -339,6 +372,7 @@ class KeychainModule(
   /**
    * Reject the same way `promise.reject(code, error)` does, with [KeychainDiagnostics] added under
    * `userInfo`. Collecting them must never replace the original error, so a failure only drops them.
+   * A read's [teeCopyReport] is recorded for [TeeCopies.status].
    */
   private fun rejectWithDiagnostics(
     promise: Promise,
@@ -346,19 +380,18 @@ class KeychainModule(
     error: Throwable,
     operation: String,
     storage: CipherStorage?,
-    alias: String
+    alias: String,
+    teeCopyReport: TeeCopyReport? = null
   ) {
     val userInfo = try {
-      Arguments.makeNativeMap(
-        mapOf(
-          KeychainDiagnostics.USER_INFO_KEY to
-            KeychainDiagnostics.describe(error, operation, storage, alias)
-        )
-      )
+      val diagnostics = KeychainDiagnostics.describe(error, operation, storage, alias, teeCopyReport?.state)
+      teeCopyReport?.keySecurityLevel = diagnostics[Maps.KEY_SECURITY_LEVEL] as? String
+      Arguments.makeNativeMap(mapOf(KeychainDiagnostics.USER_INFO_KEY to diagnostics))
     } catch (fail: Throwable) {
       Log.w(KEYCHAIN_MODULE, "Collecting keychain diagnostics failed", fail)
       null
     }
+    teeCopyReport?.let { teeCopies.record(alias, it) }
     // A null message falls back to the error's own message, as `reject(code, error)` does
     promise.reject(code, null, error, userInfo)
   }
@@ -385,7 +418,7 @@ class KeychainModule(
     for (cipher in ciphers) {
       val aliases = cipher!!.getAllKeys()
       for (alias in aliases) {
-        if (alias != WARMING_UP_ALIAS) {
+        if (alias != WARMING_UP_ALIAS && !TeeCopy.isKeyAlias(alias)) {
           result.add(alias)
         }
       }
@@ -399,20 +432,31 @@ class KeychainModule(
     getGenericPassword(service, options, promise)
   }
 
+  @ReactMethod
+  fun getTeeCopyStatus(service: String, promise: Promise) {
+    val status = teeCopies.status(service)
+    if (status == null) {
+      promise.resolve(null)
+      return
+    }
+    val result = Arguments.createMap()
+    result.putString(KeychainDiagnostics.TEE_COPY_STATE, status.state)
+    result.putBoolean(Maps.USED_TEE_COPY, status.usedTeeCopy)
+    result.putString(Maps.KEY_SECURITY_LEVEL, status.keySecurityLevel)
+    promise.resolve(result)
+  }
+
   private fun resetGenericPassword(alias: String, promise: Promise) {
     // Same lock as save: a delete landing mid-save would leave the entry encrypted with a removed key
     coroutineScope.launch {
       mutex.withLock {
         try {
-          // First we clean up the cipher storage (using the cipher storage that was used to store
-          // the entry)
-          val cipherStorageName = prefsStorage.getCipherStorageName(alias)
-          if (cipherStorageName != null) {
-            val cipherStorage = getCipherStorageByName(cipherStorageName)
-            cipherStorage?.removeKey(alias)
-          }
-          // And then we remove the entry in the shared preferences
+          val cipherStorage = prefsStorage.getCipherStorageName(alias)?.let { getCipherStorageByName(it) }
+          (cipherStorage as? CipherStorageBase)?.getKeyStoreAndLoad()
+          // Entry before keys: failing in between leaves keys with nothing to decrypt
           prefsStorage.removeEntry(alias)
+          teeCopies.removeUnusedKeys(alias)
+          cipherStorage?.removeKey(alias)
           promise.resolve(true)
         } catch (e: KeyStoreAccessException) {
           Log.e(KEYCHAIN_MODULE, e.message!!)
@@ -591,6 +635,23 @@ class KeychainModule(
       throw CryptoFailedException("No decryption results and no error. Something deeply wrong!")
     }
     return handler.decryptionResult!!
+  }
+
+  /** Throw unless [result] decrypts to [username] and [password]. */
+  @Throws(CryptoFailedException::class)
+  private suspend fun throwIfNotDecrypting(
+    alias: String,
+    storage: CipherStorage,
+    result: CipherStorage.EncryptionResult,
+    username: String,
+    password: String,
+    promptInfo: PromptInfo
+  ) {
+    val stored = PrefsStorageBase.ResultSet(result.cipherName, result.username, result.password)
+    val decrypted = decryptToResult(alias, storage, stored, promptInfo)
+    if (decrypted.username != username || decrypted.password != password) {
+      throw CryptoFailedException("The new entry does not decrypt to the saved value")
+    }
   }
 
   /** Try to encrypt with provided storage. */
@@ -801,6 +862,13 @@ class KeychainModule(
         rules = options.getString(Maps.RULES)
       }
       return rules ?: rule
+    }
+
+    /** Whether to keep (true) or remove (false) the TEE copy of the entry, default: neither. */
+    private fun getTeeCopyOrDefault(options: ReadableMap?): Boolean? {
+      if (null == options || !options.hasKey(Maps.TEE_COPY)) return null
+      if (options.getType(Maps.TEE_COPY) != ReadableType.Boolean) return null
+      return options.getBoolean(Maps.TEE_COPY)
     }
 
     /** Extract user specified storage from options. */

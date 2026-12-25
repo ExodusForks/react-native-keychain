@@ -148,7 +148,8 @@ class TeeCopies(
   /**
    * Read with [readOriginal], falling back to the copy. Rethrows the original's error as is. After a
    * successful read, [keep] true keeps a copy, false removes it unless it is a copy of this entry
-   * that does not decrypt to the same value, and null leaves it as it is.
+   * that does not decrypt to the same value, this process has read it, or the entry no longer
+   * decrypts just before the removal, and null leaves it as it is.
    */
   suspend fun read(
     service: String,
@@ -167,7 +168,7 @@ class TeeCopies(
     }
     when (keep) {
       true -> planKeeping(service, entry, original, report)
-      false -> planRemoval(service, entry, original, report)
+      false -> planRemoval(service, entry, original, report, readOriginal)
       null -> Unit
     }
     return original
@@ -268,7 +269,8 @@ class TeeCopies(
     service: String,
     entry: ResultSet,
     original: DecryptionResult,
-    report: TeeCopyReport
+    report: TeeCopyReport,
+    readOriginal: suspend () -> DecryptionResult
   ) {
     try {
       val hash = TeeCopy.hashOf(entry)
@@ -289,7 +291,7 @@ class TeeCopies(
       report.state = attempt.state
       report.startKeeping = {
         scope.launch(Dispatchers.IO) {
-          keeping.withLock { attempt.state = remove(service, hash, original) }
+          keeping.withLock { attempt.state = remove(service, hash, original, readOriginal) }
         }
       }
     } catch (fail: Throwable) {
@@ -298,14 +300,26 @@ class TeeCopies(
     }
   }
 
-  private suspend fun remove(service: String, hash: String, original: DecryptionResult): String {
+  private suspend fun remove(
+    service: String,
+    hash: String,
+    original: DecryptionResult,
+    readOriginal: suspend () -> DecryptionResult
+  ): String {
     try {
       val copy = prefsStorage.getTeeCopy(service)?.takeIf { it.originalHash == hash }
       if (copy != null) {
         val decrypted = decryptOrNull(copy)
         if (decrypted == null || !isSame(decrypted, original)) return TeeCopyReport.FAILED
       }
-      val removed = lock.withLock { prefsStorage.removeTeeCopy(service, hash) }
+      val removed = lock.withLock {
+        if (statuses[service]?.usedTeeCopy == true) return TeeCopyReport.VALID
+        if (copy != null) {
+          val again = readOrNull(readOriginal)
+          if (again == null || !isSame(again, original)) return TeeCopyReport.VALID
+        }
+        prefsStorage.removeTeeCopy(service, hash)
+      }
       removeUnusedKeys(service, keepingCipher)
       return if (removed) TeeCopyReport.NONE else TeeCopyReport.FAILED
     } catch (fail: Throwable) {
@@ -366,6 +380,15 @@ class TeeCopies(
       keepingCipher.decryptCopy(copy.keyAlias, copy.username, copy.password)
     } catch (fail: Throwable) {
       Log.w(LOG_TAG, "The TEE copy no longer decrypts", fail)
+      null
+    }
+  }
+
+  private suspend fun readOrNull(readOriginal: suspend () -> DecryptionResult): DecryptionResult? {
+    return try {
+      readOriginal()
+    } catch (fail: Throwable) {
+      Log.w(LOG_TAG, "The entry no longer decrypts, so its TEE copy is kept", fail)
       null
     }
   }

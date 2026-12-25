@@ -784,6 +784,79 @@ class TeeCopiesTest {
   }
 
   @Test
+  fun `switched off, a read of the entry keeps a copy this process has read`() {
+    saveWithKeyIn(STRONGBOX)
+    settledRead()
+    val before = prefs.snapshot()
+    val keysBefore = keys.toMap()
+    newProcess()
+    val originalKey = refuse(keys.getValue(SERVICE))
+    assertRead(read(teeCopy = false), used = true, state = "valid", level = "STRONGBOX")
+    originalKey.failOnUse = null
+
+    assertRead(read(teeCopy = false), used = false, state = "pending", level = "STRONGBOX")
+    awaitKeeping()
+
+    assertEquals(before, prefs.snapshot())
+    assertEquals(keysBefore, keys.toMap())
+    assertEquals(expectedStatus("valid", used = true), status())
+  }
+
+  @Test
+  fun `switched off, a copy read while its removal waits is kept`() {
+    saveWithKeyIn(STRONGBOX)
+    settledRead()
+    val before = prefs.snapshot()
+    val keysBefore = keys.toMap()
+    newProcess()
+    val keeping = ReflectionHelpers.getField<Mutex>(teeCopies, "keeping")
+    runBlocking { keeping.lock() }
+
+    assertRead(read(teeCopy = false), used = false, state = "pending", level = "STRONGBOX")
+    val originalKey = refuse(keys.getValue(SERVICE))
+    assertRead(read(teeCopy = false), used = true, state = "valid", level = "STRONGBOX")
+    originalKey.failOnUse = null
+    keeping.unlock()
+    awaitKeeping()
+
+    assertEquals(before, prefs.snapshot())
+    assertEquals(keysBefore, keys.toMap())
+    assertRead(read(teeCopy = false), used = false, state = "valid", level = "STRONGBOX")
+  }
+
+  @Test
+  fun `switched off, a copy is kept when the entry stops decrypting before the copy is removed`() {
+    val failures = mapOf<String, (FakeAndroidKeyStore.FakeKey) -> Unit>(
+      "refused" to { key -> refuse(key) },
+      "needs authentication" to { key -> key.failOnUse = { UserNotAuthenticatedException() } },
+    )
+    for ((name, fail) in failures) {
+      saveWithKeyIn(STRONGBOX)
+      settledRead()
+      val before = prefs.snapshot()
+      val keysBefore = keys.toMap()
+      val originalKey = keys.getValue(SERVICE)
+      val keeping = ReflectionHelpers.getField<TeeCopyCipher>(teeCopies, "keepingCipher")
+      ReflectionHelpers.setField(teeCopies, "keepingCipher", object : TeeCopyCipher by keeping {
+        override fun decryptCopy(alias: String, username: ByteArray, password: ByteArray) =
+          keeping.decryptCopy(alias, username, password).also { fail(originalKey) }
+      })
+      newProcess()
+
+      assertRead(read(teeCopy = false), used = false, state = "pending", level = "STRONGBOX")
+      awaitKeeping()
+
+      assertEquals(name, before, prefs.snapshot())
+      assertEquals(name, keysBefore, keys.toMap())
+      assertEquals(name, expectedStatus("valid", used = false), status())
+      refuse(originalKey)
+      assertRead(read(teeCopy = false), used = true, state = "valid", level = "STRONGBOX")
+      ReflectionHelpers.setField(teeCopies, "keepingCipher", keeping)
+      reset()
+    }
+  }
+
+  @Test
   fun `switched off, a copy that does not decrypt to the entry is kept and checked again by the next process`() {
     val failures = mapOf<String, (TeeCopy) -> Unit>(
       "decrypts to something else" to { copy ->
